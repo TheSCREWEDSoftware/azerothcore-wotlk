@@ -1,3 +1,19 @@
+"""AzerothCore SQL codestyle check.
+
+Usage, from any directory:
+
+    python apps/codestyle/codestyle-sql.py [--dry-run] [PATH ...]
+
+Without PATH the files in data/sql/updates/pending_db_* are checked, and files changed in
+data/sql/base or data/sql/archive (compared to origin/master) fail the directory check.
+With PATH only those files, or the files below those directories, are checked.
+
+Every file runs through every check and every finding is printed: nothing stops at the
+first error. --dry-run prints the same report but always exits 0 and never fetches from git.
+
+Full description of every check: apps/codestyle/README.md
+"""
+import argparse
 import io
 import os
 import sys
@@ -5,51 +21,297 @@ import re
 import glob
 import subprocess
 
-base_dir = os.getcwd()
+# The repository root, two levels above this script, so the check runs from any directory
+base_dir = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
 # Get the pending directory of the project
 pattern = os.path.join(base_dir, 'data/sql/updates/pending_db_*')
 src_directory = glob.glob(pattern)
 
-# Get files from base dir
-base_pattern = os.path.join(base_dir, 'data/sql/base/db_*')
-base_directory = glob.glob(base_pattern)
-
-# Get files from archive dir
-archive_pattern = os.path.join(base_dir, 'data/sql/archive/db_*')
-archive_directory = glob.glob(archive_pattern)
+PASSED = "Passed"
+FAILED = "Failed"
+SKIPPED = "Skipped"
+WARNED = "Warnings"
 
 # Global variables
 error_handler = False
+error_count = 0
+current_error_category = None
+warnings_list = []
+# Mandatory checks start as Passed. Optional checks start as Skipped and only turn into
+# Passed or Failed once a file holds something they apply to.
 results = {
-    "Multiple blank lines check": "Passed",
-    "Trailing whitespace check": "Passed",
-    "SQL codestyle check": "Passed",
-    "INSERT, UPDATE & DELETE safety usage check": "Passed",
-    "Missing semicolon check": "Passed",
-    "Backtick check": "Passed",
-    "Directory check": "Passed",
-    "Table engine check": "Passed"
+    "Multiple blank lines check": PASSED,
+    "Trailing whitespace check": PASSED,
+    "Newline check": PASSED,
+    "SQL codestyle check": PASSED,
+    "INSERT, UPDATE & DELETE safety usage check": PASSED,
+    "Missing semicolon check": PASSED,
+    "Backtick check": PASSED,
+    "Directory check": PASSED,
+    "Table engine check": SKIPPED,
+    "Column type check": SKIPPED,
+    "USE statement check": SKIPPED,
+    "Bitwise mask check": SKIPPED,
+    "Compact queries check": SKIPPED,
+    "Sniffed data check": SKIPPED
 }
+# Tables whose rows must never be removed
+NOT_DELETE_TABLES = ["creature_template", "gameobject_template", "item_template", "quest_template"]
+
+# Tables where several single statements are often kept apart on purpose, one block per script
+# or per condition group, so the compact queries check only warns about them
+COMPACT_WARNING_TABLES = ["smart_scripts", "conditions"]
+
+# Flag columns: an UPDATE has to set or clear bits (`x` = `x` | N, `x` = `x` & ~N) instead of
+# overwriting the whole field, which would drop the other bits, sniffed ones included.
+# Resetting a field to 0 is allowed.
+BITWISE_COLUMNS = {
+    "broadcast_text": ["Flags"],
+    "creature": ["dynamicflags", "npcflag", "unit_flags"],
+    "creature_template": ["dynamicflags", "flags_extra", "npcflag", "type_flags", "unit_flags", "unit_flags2"],
+    "game_event_npcflag": ["npcflag"],
+    "gameobject_template_addon": ["flags"],
+    "gossip_menu_option": ["OptionNpcFlag"],
+    "item_template": ["Flags", "flagsCustom", "FlagsExtra"],
+    "quest_template": ["Flags"],
+    "quest_template_addon": ["SpecialFlags"]
+}
+
+# Mask columns that are usually written as a whole (a proc definition, a spawn or phase mask,
+# a race or class mask): an absolute value only warns
+BITWISE_WARNING_COLUMNS = {
+    "creature": ["phaseMask", "spawnMask"],
+    "disables": ["flags"],
+    "game_event_battleground_holiday": ["bgflag"],
+    "gameobject": ["phaseMask", "spawnMask"],
+    "mail_level_reward": ["raceMask"],
+    "npc_spellclick_spells": ["cast_flags"],
+    "playercreateinfo_cast_spell": ["classMask", "raceMask"],
+    "playercreateinfo_skills": ["classMask", "raceMask"],
+    "playercreateinfo_spell_custom": ["classmask", "racemask"],
+    "points_of_interest": ["Flags"],
+    "quest_poi": ["Flags"],
+    "smart_scripts": ["event_flags", "event_phase_mask"],
+    "spell_area": ["racemask"],
+    "spell_enchant_proc_data": ["attributeMask"],
+    "spell_proc": ["AttributesMask", "HitMask", "ProcFlags", "SchoolMask", "SpellFamilyMask0", "SpellFamilyMask1",
+                   "SpellFamilyMask2", "SpellPhaseMask", "SpellTypeMask"]
+}
+
+# Columns the client receives from the server, so their retail value can be read from a sniff
+# (WowPacketParser output for 3.3.5a / 3.4.x, limited to columns that exist in the AzerothCore
+# world database). Changing one needs sniff evidence. Primary keys and the columns the parser
+# only fills with a default (guid, spawntimesecs, wander_distance, MovementType, ...) are left out.
+# Keep in sync with .agents/docs/systems/sniffed-fields.md
+SNIFFED_COLUMNS = {
+    "broadcast_text": [
+        "LanguageID", "MaleText", "FemaleText", "EmoteID1", "EmoteID2", "EmoteID3", "EmoteDelay1", "EmoteDelay2",
+        "EmoteDelay3", "SoundEntriesId", "EmotesID", "Flags", "VerifiedBuild"
+    ],
+    "broadcast_text_locale": ["MaleText", "FemaleText", "VerifiedBuild"],
+    "creature": [
+        "id", "map", "zoneId", "areaId", "spawnMask", "phaseMask", "equipment_id", "position_x", "position_y",
+        "position_z", "orientation", "npcflag", "unit_flags", "dynamicflags", "VerifiedBuild", "CreateObject"
+    ],
+    "creature_addon": ["mount", "bytes1", "bytes2", "emote", "auras"],
+    "creature_equip_template": ["ItemID1", "ItemID2", "ItemID3", "VerifiedBuild"],
+    "creature_model_info": ["BoundingRadius", "CombatReach", "VerifiedBuild"],
+    "creature_questitem": ["ItemId", "VerifiedBuild"],
+    "creature_template": [
+        "KillCredit1", "KillCredit2", "name", "subname", "IconName", "gossip_menu_id", "minlevel", "maxlevel",
+        "faction", "npcflag", "speed_walk", "speed_run", "rank", "BaseAttackTime", "RangeAttackTime", "unit_class",
+        "unit_flags", "unit_flags2", "dynamicflags", "family", "type", "type_flags", "VehicleId", "HoverHeight",
+        "HealthModifier", "ManaModifier", "RacialLeader", "movementId", "VerifiedBuild"
+    ],
+    "creature_template_addon": ["mount", "bytes1", "bytes2", "emote", "auras"],
+    "creature_template_locale": ["Name", "Title", "VerifiedBuild"],
+    "creature_template_model": ["CreatureDisplayID", "DisplayScale", "Probability", "VerifiedBuild"],
+    "creature_template_spell": ["Spell", "VerifiedBuild"],
+    "creature_text": ["Text", "Type", "Language", "Emote", "Sound", "BroadcastTextId"],
+    "gameobject": [
+        "id", "map", "zoneId", "areaId", "spawnMask", "phaseMask", "position_x", "position_y", "position_z",
+        "orientation", "rotation0", "rotation1", "rotation2", "rotation3", "animprogress", "state", "VerifiedBuild"
+    ],
+    "gameobject_addon": ["parent_rotation0", "parent_rotation1", "parent_rotation2", "parent_rotation3"],
+    "gameobject_questitem": ["ItemId", "VerifiedBuild"],
+    "gameobject_template": [
+        "type", "displayId", "name", "IconName", "castBarCaption", "unk1", "size", "Data0", "Data1", "Data2", "Data3",
+        "Data4", "Data5", "Data6", "Data7", "Data8", "Data9", "Data10", "Data11", "Data12", "Data13", "Data14",
+        "Data15", "Data16", "Data17", "Data18", "Data19", "Data20", "Data21", "Data22", "Data23", "VerifiedBuild"
+    ],
+    "gameobject_template_addon": ["faction", "flags"],
+    "gameobject_template_locale": ["name", "castBarCaption", "VerifiedBuild"],
+    "gossip_menu_option": [
+        "OptionIcon", "OptionText", "OptionBroadcastTextID", "OptionType", "OptionNpcFlag", "ActionMenuID",
+        "ActionPoiID", "BoxCoded", "BoxMoney", "BoxText", "BoxBroadcastTextID", "VerifiedBuild"
+    ],
+    "item_template": [
+        "class", "subclass", "SoundOverrideSubclass", "name", "displayid", "Quality", "Flags", "FlagsExtra",
+        "BuyCount", "BuyPrice", "SellPrice", "InventoryType", "AllowableClass", "AllowableRace", "ItemLevel",
+        "RequiredLevel", "RequiredSkill", "RequiredSkillRank", "requiredspell", "requiredhonorrank",
+        "RequiredCityRank", "RequiredReputationFaction", "RequiredReputationRank", "maxcount", "stackable",
+        "ContainerSlots", "stat_type1", "stat_value1", "stat_type2", "stat_value2", "stat_type3", "stat_value3",
+        "stat_type4", "stat_value4", "stat_type5", "stat_value5", "stat_type6", "stat_value6", "stat_type7",
+        "stat_value7", "stat_type8", "stat_value8", "stat_type9", "stat_value9", "stat_type10", "stat_value10",
+        "ScalingStatDistribution", "ScalingStatValue", "dmg_min1", "dmg_max1", "dmg_type1", "dmg_min2", "dmg_max2",
+        "dmg_type2", "armor", "holy_res", "fire_res", "nature_res", "frost_res", "shadow_res", "arcane_res", "delay",
+        "ammo_type", "RangedModRange", "spellid_1", "spelltrigger_1", "spellcharges_1", "spellppmRate_1",
+        "spellcooldown_1", "spellcategory_1", "spellcategorycooldown_1", "spellid_2", "spelltrigger_2",
+        "spellcharges_2", "spellppmRate_2", "spellcooldown_2", "spellcategory_2", "spellcategorycooldown_2",
+        "spellid_3", "spelltrigger_3", "spellcharges_3", "spellppmRate_3", "spellcooldown_3", "spellcategory_3",
+        "spellcategorycooldown_3", "spellid_4", "spelltrigger_4", "spellcharges_4", "spellppmRate_4",
+        "spellcooldown_4", "spellcategory_4", "spellcategorycooldown_4", "spellid_5", "spelltrigger_5",
+        "spellcharges_5", "spellppmRate_5", "spellcooldown_5", "spellcategory_5", "spellcategorycooldown_5",
+        "bonding", "description", "PageText", "LanguageID", "PageMaterial", "startquest", "lockid", "Material",
+        "sheath", "RandomProperty", "RandomSuffix", "block", "itemset", "MaxDurability", "area", "Map", "BagFamily",
+        "TotemCategory", "socketColor_1", "socketContent_1", "socketColor_2", "socketContent_2", "socketColor_3",
+        "socketContent_3", "socketBonus", "GemProperties", "RequiredDisenchantSkill", "ArmorDamageModifier",
+        "duration", "ItemLimitCategory", "HolidayId", "VerifiedBuild"
+    ],
+    "item_template_locale": ["Name", "Description", "VerifiedBuild"],
+    "npc_text": [
+        "text0_0", "text0_1", "BroadcastTextID0", "lang0", "Probability0", "em0_0", "em0_1", "em0_2", "em0_3",
+        "em0_4", "em0_5", "text1_0", "text1_1", "BroadcastTextID1", "lang1", "Probability1", "em1_0", "em1_1",
+        "em1_2", "em1_3", "em1_4", "em1_5", "text2_0", "text2_1", "BroadcastTextID2", "lang2", "Probability2",
+        "em2_0", "em2_1", "em2_2", "em2_3", "em2_4", "em2_5", "text3_0", "text3_1", "BroadcastTextID3", "lang3",
+        "Probability3", "em3_0", "em3_1", "em3_2", "em3_3", "em3_4", "em3_5", "text4_0", "text4_1",
+        "BroadcastTextID4", "lang4", "Probability4", "em4_0", "em4_1", "em4_2", "em4_3", "em4_4", "em4_5", "text5_0",
+        "text5_1", "BroadcastTextID5", "lang5", "Probability5", "em5_0", "em5_1", "em5_2", "em5_3", "em5_4", "em5_5",
+        "text6_0", "text6_1", "BroadcastTextID6", "lang6", "Probability6", "em6_0", "em6_1", "em6_2", "em6_3",
+        "em6_4", "em6_5", "text7_0", "text7_1", "BroadcastTextID7", "lang7", "Probability7", "em7_0", "em7_1",
+        "em7_2", "em7_3", "em7_4", "em7_5", "VerifiedBuild"
+    ],
+    "npc_trainer": ["MoneyCost", "ReqSkillLine", "ReqSkillRank", "ReqLevel"],
+    "npc_vendor": ["slot", "maxcount", "ExtendedCost", "VerifiedBuild"],
+    "page_text": ["Text", "NextPageID", "VerifiedBuild"],
+    "page_text_locale": ["Text", "VerifiedBuild"],
+    "playercreateinfo": ["map", "zone", "position_x", "position_y", "position_z", "orientation"],
+    "points_of_interest": ["PositionX", "PositionY", "Icon", "Flags", "Importance", "Name"],
+    "quest_details": [
+        "Emote1", "Emote2", "Emote3", "Emote4", "EmoteDelay1", "EmoteDelay2", "EmoteDelay3", "EmoteDelay4",
+        "VerifiedBuild"
+    ],
+    "quest_greeting": ["GreetEmoteType", "GreetEmoteDelay", "Greeting", "VerifiedBuild"],
+    "quest_greeting_locale": ["Greeting", "VerifiedBuild"],
+    "quest_offer_reward": [
+        "Emote1", "Emote2", "Emote3", "Emote4", "EmoteDelay1", "EmoteDelay2", "EmoteDelay3", "EmoteDelay4",
+        "RewardText", "VerifiedBuild"
+    ],
+    "quest_offer_reward_locale": ["RewardText", "VerifiedBuild"],
+    "quest_poi": ["ObjectiveIndex", "MapID", "WorldMapAreaId", "Floor", "Priority", "Flags", "VerifiedBuild"],
+    "quest_poi_points": ["X", "Y", "VerifiedBuild"],
+    "quest_request_items": ["EmoteOnComplete", "EmoteOnIncomplete", "CompletionText", "VerifiedBuild"],
+    "quest_request_items_locale": ["CompletionText", "VerifiedBuild"],
+    "quest_template": [
+        "QuestType", "QuestLevel", "MinLevel", "QuestSortID", "QuestInfoID", "SuggestedGroupNum",
+        "RequiredFactionId1", "RequiredFactionId2", "RequiredFactionValue1", "RequiredFactionValue2",
+        "RewardNextQuest", "RewardXPDifficulty", "RewardMoney", "RewardMoneyDifficulty", "RewardDisplaySpell",
+        "RewardSpell", "RewardHonor", "RewardKillHonor", "StartItem", "Flags", "RequiredPlayerKills", "RewardItem1",
+        "RewardAmount1", "RewardItem2", "RewardAmount2", "RewardItem3", "RewardAmount3", "RewardItem4",
+        "RewardAmount4", "ItemDrop1", "ItemDropQuantity1", "ItemDrop2", "ItemDropQuantity2", "ItemDrop3",
+        "ItemDropQuantity3", "ItemDrop4", "ItemDropQuantity4", "RewardChoiceItemID1", "RewardChoiceItemQuantity1",
+        "RewardChoiceItemID2", "RewardChoiceItemQuantity2", "RewardChoiceItemID3", "RewardChoiceItemQuantity3",
+        "RewardChoiceItemID4", "RewardChoiceItemQuantity4", "RewardChoiceItemID5", "RewardChoiceItemQuantity5",
+        "RewardChoiceItemID6", "RewardChoiceItemQuantity6", "POIContinent", "POIx", "POIy", "POIPriority",
+        "RewardTitle", "RewardTalents", "RewardArenaPoints", "RewardFactionID1", "RewardFactionValue1",
+        "RewardFactionOverride1", "RewardFactionID2", "RewardFactionValue2", "RewardFactionOverride2",
+        "RewardFactionID3", "RewardFactionValue3", "RewardFactionOverride3", "RewardFactionID4",
+        "RewardFactionValue4", "RewardFactionOverride4", "RewardFactionID5", "RewardFactionValue5",
+        "RewardFactionOverride5", "TimeAllowed", "AllowableRaces", "LogTitle", "LogDescription", "QuestDescription",
+        "AreaDescription", "QuestCompletionLog", "RequiredNpcOrGo1", "RequiredNpcOrGo2", "RequiredNpcOrGo3",
+        "RequiredNpcOrGo4", "RequiredNpcOrGoCount1", "RequiredNpcOrGoCount2", "RequiredNpcOrGoCount3",
+        "RequiredNpcOrGoCount4", "RequiredItemId1", "RequiredItemId2", "RequiredItemId3", "RequiredItemId4",
+        "RequiredItemId5", "RequiredItemId6", "RequiredItemCount1", "RequiredItemCount2", "RequiredItemCount3",
+        "RequiredItemCount4", "RequiredItemCount5", "RequiredItemCount6", "Unknown0", "ObjectiveText1",
+        "ObjectiveText2", "ObjectiveText3", "ObjectiveText4", "VerifiedBuild"
+    ],
+    "quest_template_locale": [
+        "Title", "Details", "Objectives", "EndText", "CompletedText", "ObjectiveText1", "ObjectiveText2",
+        "ObjectiveText3", "ObjectiveText4", "VerifiedBuild"
+    ],
+    "spell_target_position": ["MapID", "PositionX", "PositionY", "PositionZ", "VerifiedBuild"],
+    "trainer": ["Type", "Greeting", "VerifiedBuild"],
+    "trainer_spell": [
+        "MoneyCost", "ReqSkillLine", "ReqSkillRank", "ReqAbility1", "ReqAbility2", "ReqAbility3", "ReqLevel",
+        "VerifiedBuild"
+    ],
+}
+
+# Server-side columns that decide which script drives an entry
+SCRIPT_COLUMNS = ["AIName", "ScriptName"]
+
+def print_error_with_spacing(error_message: str, category: str) -> None:
+    global current_error_category, error_count
+
+    # Add spacing only when switching to a different category
+    if current_error_category is not None and current_error_category != category:
+        print()
+
+    print(error_message)
+    current_error_category = category
+    error_count += 1
+
+# Mark a check as failed, which also fails the whole run
+def fail_check(check: str) -> None:
+    global error_handler
+    error_handler = True
+    results[check] = FAILED
+
+# A check that only warns: it never fails the run
+def warn_check(check: str, warning: str) -> None:
+    warnings_list.append(warning)
+    if results[check] != FAILED:
+        results[check] = WARNED
+
+# "line 5", "lines 5, 8 and 12", or the first few lines and a count when there are many
+def format_lines(line_numbers: list) -> str:
+    if len(line_numbers) == 1:
+        return f"line {line_numbers[0]}"
+    shown = [str(line) for line in line_numbers[:6]]
+    if len(line_numbers) > len(shown):
+        return f"lines {', '.join(shown)} and {len(line_numbers) - len(shown)} more"
+    return f"lines {', '.join(shown[:-1])} and {shown[-1]}"
+
+# An optional check found something it applies to: Skipped becomes Passed, Failed stays Failed
+def mark_applicable(check: str) -> None:
+    if results[check] == SKIPPED:
+        results[check] = PASSED
 
 # Collect all files in all directories
 def collect_files_from_directories(directories: list) -> list:
     all_files = []
     for directory in directories:
         for root, _, files in os.walk(directory):
-            for file in files:
+            for file in sorted(files):
                 if not file.endswith('.sh'):  # Skip .sh files
                     all_files.append(os.path.join(root, file))
     return all_files
 
+# Files named on the command line: a file is taken as is, a directory is walked
+def collect_files_from_paths(paths: list) -> list:
+    all_files = []
+    for path in paths:
+        if os.path.isdir(path):
+            all_files.extend(file for file in collect_files_from_directories([path]) if file.endswith('.sql'))
+        elif os.path.isfile(path):
+            all_files.append(path)
+        else:
+            print_error_with_spacing(f"❌ Path not found: {path}", "path")
+            fail_check("SQL codestyle check")
+    return all_files
+
 # Used to find changed or added files compared to master.
-def get_changed_files() -> list:
-    subprocess.run(["git", "fetch", "origin", "master"], check=True)
+def get_changed_files(fetch: bool = True) -> list:
+    if fetch:
+        subprocess.run(["git", "fetch", "origin", "master"], check=True, cwd=base_dir)
     result = subprocess.run(
         ["git", "diff", "--name-status", "origin/master"],
+        cwd=base_dir,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        check=True,
     )
     changed_files = []
     for line in result.stdout.strip().splitlines():
@@ -60,57 +322,116 @@ def get_changed_files() -> list:
             changed_files.append(path)
     return changed_files
 
+# Path components of a file, relative to the repository when it lies inside it, so a
+# directory called "base" or "archive" above the repository is never taken for data/sql/base
+def relative_path_parts(file_path: str) -> list:
+    absolute = os.path.abspath(file_path)
+    try:
+        relative = os.path.relpath(absolute, base_dir)
+    except ValueError:  # another drive on Windows
+        relative = absolute
+    if relative.startswith(os.pardir):
+        relative = absolute
+    return os.path.normpath(relative).split(os.sep)
+
+def in_base_or_archive(file_path: str) -> bool:
+    parts = relative_path_parts(file_path)
+    return "base" in parts or "archive" in parts
+
+# Run every check on one file. A file that can't be read is reported and the run goes on.
+def check_file(file_path: str) -> None:
+    try:
+        with open(file_path, 'r', encoding='utf-8') as file:
+            multiple_blank_lines_check(file, file_path)
+            trailing_whitespace_check(file, file_path)
+            newline_check(file, file_path)
+            sql_check(file, file_path)
+            insert_delete_safety_check(file, file_path)
+            semicolon_check(file, file_path)
+            backtick_check(file, file_path)
+            non_innodb_engine_check(file, file_path)
+            column_type_check(file, file_path)
+            use_statement_check(file, file_path)
+            bitwise_mask_check(file, file_path)
+            compact_queries_check(file, file_path)
+            sniffable_data_check(file, file_path)
+    except UnicodeDecodeError:
+        print_error_with_spacing(f"❌ Could not decode file {file_path} (it must be UTF-8)", "decode")
+        fail_check("SQL codestyle check")
+    except OSError as error:
+        print_error_with_spacing(f"❌ Could not read file {file_path}: {error}", "decode")
+        fail_check("SQL codestyle check")
+
 # Main function to parse all the files of the project
-def parsing_file(files: list) -> None:
+def parsing_file(files: list, explicit_paths: bool, dry_run: bool) -> None:
     print("Starting AzerothCore SQL Codestyle check...")
     print(" ")
     print("Please read the SQL Standards for AzerothCore:")
     print("https://www.azerothcore.org/wiki/sql-standards")
     print(" ")
+    if dry_run:
+        print("Dry run: every finding is reported, the exit code stays 0.")
+        print(" ")
 
-    # Iterate over all files in data/sql/updates/pending_db_*
+    # Iterate over all files in data/sql/updates/pending_db_*, or over the given paths
+    checked_files = 0
     for file_path in files:
-        if "base" not in file_path and "archive" not in file_path:
-            try:
-                with open(file_path, 'r', encoding='utf-8') as file:
-                    multiple_blank_lines_check(file, file_path)
-                    trailing_whitespace_check(file, file_path)
-                    sql_check(file, file_path)
-                    insert_delete_safety_check(file, file_path)
-                    semicolon_check(file, file_path)
-                    backtick_check(file, file_path)
-                    non_innodb_engine_check(file, file_path)
-            except UnicodeDecodeError:
-                print(f"\n❌ Could not decode file {file_path}")
-                sys.exit(1)
+        if in_base_or_archive(file_path):
+            continue
+        check_file(file_path)
+        checked_files += 1
 
-    # Make sure we only check changed or added files when we work with base/archive paths
-    changed_files = get_changed_files()
-    # Iterate over all file paths
-    for file_path in changed_files:
-        if "base" in file_path or "archive" in file_path:
-            try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    directory_check(f, file_path)
-            except UnicodeDecodeError:
-                print(f"\n❌ Could not decode file {file_path}")
-                sys.exit(1)
+    if explicit_paths:
+        # The given files are judged by where they lie, there is nothing to compare against
+        for file_path in files:
+            if in_base_or_archive(file_path):
+                directory_check(None, file_path)
+    else:
+        # Make sure we only check changed or added files when we work with base/archive paths
+        try:
+            changed_files = get_changed_files(fetch = not dry_run)
+        except (subprocess.CalledProcessError, OSError) as error:
+            changed_files = []
+            if dry_run:
+                results["Directory check"] = SKIPPED
+                warnings_list.append(f"❗ Directory check skipped, git could not compare to origin/master: {error}")
+            else:
+                print_error_with_spacing(f"❌ Could not compare to origin/master: {error}", "directory")
+                fail_check("Directory check")
+        # Iterate over all file paths, which git reports relative to the repository root. Only
+        # data/sql/base and data/sql/archive count: a "base" directory elsewhere is no SQL base.
+        for file_path in changed_files:
+            if file_path.startswith(("data/sql/base/", "data/sql/archive/")):
+                directory_check(None, os.path.relpath(os.path.join(base_dir, file_path)))
+
+    # Warnings never fail the run, they are listed after the errors
+    if warnings_list:
+        print()
+        for warning in warnings_list:
+            print(warning)
 
     # Output the results
     print("\n ")
+    icons = {PASSED: "✅", FAILED: "❌", SKIPPED: "➖", WARNED: "❗"}
     for check, result in results.items():
-        print(f"{check} : {result}")
+        suffix = " (nothing to check)" if result == SKIPPED else ""
+        print(f"{icons[result]} {check}: {result}{suffix}")
+    print(" ")
+    print(f"{checked_files} file(s) checked, {error_count} error(s), {len(warnings_list)} warning(s)")
+    print(" ")
+    print("Please read the SQL Standards for AzerothCore:")
+    print("https://www.azerothcore.org/wiki/sql-standards")
     if error_handler:
-        print("\n ")
         print("\n❌ Please fix the codestyle issues above.")
-        sys.exit(1)
+        if dry_run:
+            print("Dry run: exiting with 0 anyway.")
+        else:
+            sys.exit(1)
     else:
-        print("\n ")
-        print(f"\n✅ Everything looks good")
+        print("\n✅ Everything looks good")
 
 # Codestyle patterns checking for multiple blank lines
 def multiple_blank_lines_check(file: io, file_path: str) -> None:
-    global error_handler, results
     file.seek(0)  # Reset file pointer to the beginning
     check_failed = False
     consecutive_blank_lines = 0
@@ -119,99 +440,200 @@ def multiple_blank_lines_check(file: io, file_path: str) -> None:
         if line.strip() == '':
             consecutive_blank_lines += 1
             if consecutive_blank_lines > 1:
-                print(f"❌ Multiple blank lines found in {file_path} at line {line_number - 1}")
+                print_error_with_spacing(
+                    f"❌ Multiple blank lines found in {file_path} at line {line_number - 1}", "blank_lines")
                 check_failed = True
         else:
             consecutive_blank_lines = 0
     # Additional check for the end of the file
     if consecutive_blank_lines >= 1:
-        print(f"❌ Multiple blank lines found at the end of: {file_path}")
+        print_error_with_spacing(f"❌ Multiple blank lines found at the end of: {file_path}", "blank_lines")
         check_failed = True
     # Handle the script error and update the result output
     if check_failed:
-        error_handler = True
-        results["Multiple blank lines check"] = "Failed"
+        fail_check("Multiple blank lines check")
 
 # Codestyle patterns checking for whitespace at the end of the lines
 def trailing_whitespace_check(file: io, file_path: str) -> None:
-    global error_handler, results
     file.seek(0)  # Reset file pointer to the beginning
     check_failed = False
     # Parse all the file
     for line_number, line in enumerate(file, start = 1):
-        if line.endswith(' \n'):
-            print(f"❌ Trailing whitespace found: {file_path} at line {line_number}")
+        content = line.rstrip('\n')
+        # A whitespace-only line is a blank line, which the blank lines check judges
+        if content.strip() and content != content.rstrip():
+            print_error_with_spacing(f"❌ Trailing whitespace found: {file_path} at line {line_number}", "whitespace")
             check_failed = True
     if check_failed:
-        error_handler = True
-        results["Trailing whitespace check"] = "Failed"
+        fail_check("Trailing whitespace check")
+
+# Codestyle patterns checking for a newline at the end of the file
+def newline_check(file: io, file_path: str) -> None:
+    file.seek(0)  # Reset file pointer to the beginning
+    lines = file.readlines()
+
+    if lines and not lines[-1].endswith('\n'):
+        print_error_with_spacing(
+            f"❌ The last line is not a newline (in case of false-positives, check your LF or CRLF). "
+            f"Please add a newline: {file_path}", "newline")
+        fail_check("Newline check")
 
 # Codestyle patterns checking for various codestyle issues
 def sql_check(file: io, file_path: str) -> None:
-    global error_handler, results
     file.seek(0)  # Reset file pointer to the beginning
     check_failed = False
 
     # Parse all the file
     for line_number, line in enumerate(file, start = 1):
         if [match for match in ['broadcast_text'] if match in line]:
-            print(
-                f"❌ DON'T EDIT broadcast_text TABLE UNLESS YOU KNOW WHAT YOU ARE DOING!\nThis error can safely be ignored if the changes are approved to be sniffed: {file_path} at line {line_number}")
+            print_error_with_spacing(
+                f"❌ DON'T EDIT broadcast_text TABLE UNLESS YOU KNOW WHAT YOU ARE DOING!\nThis error "
+                f"can safely be ignored if the changes are approved to be sniffed: {file_path} at "
+                f"line {line_number}", "sql_codestyle")
             check_failed = True
         if "EntryOrGuid" in line:
-            print(
-                f"❌ Please use entryorguid syntax instead of EntryOrGuid in {file_path} at line {line_number}\nWe recommend to use keira to have the right syntax in auto-query generation")
+            print_error_with_spacing(
+                f"❌ Please use entryorguid syntax instead of EntryOrGuid in {file_path} at line "
+                f"{line_number}\nWe recommend to use keira to have the right syntax in auto-query "
+                f"generation", "sql_codestyle")
             check_failed = True
         if [match for match in [';;'] if match in line]:
-            print(
-                f"❌ Double semicolon (;;) found in {file_path} at line {line_number}")
+            print_error_with_spacing(
+                f"❌ Double semicolon (;;) found in {file_path} at line {line_number}", "sql_codestyle")
             check_failed = True
         if re.match(r"\t", line):
-            print(
-                f"❌ Tab found! Replace it to 4 spaces: {file_path} at line {line_number}")
-            check_failed = True
-
-        last_line = line[-1].strip()
-        if last_line:
-            print(
-                f"❌ The last line is not a newline. Please add a newline: {file_path}")
+            print_error_with_spacing(
+                f"❌ Tab found! Replace it to 4 spaces: {file_path} at line {line_number}", "sql_codestyle")
             check_failed = True
 
     # Handle the script error and update the result output
     if check_failed:
-        error_handler = True
-        results["SQL codestyle check"] = "Failed"
+        fail_check("SQL codestyle check")
+
+# The file as (raw lines, sanitized lines): a sanitized line holds only the SQL of that line,
+# without comments and with every string literal reduced to '', so a keyword, a ";" or a
+# type name inside a text value is never read as SQL. Both lists have the same length.
+def read_sql_lines(file: io) -> tuple:
+    file.seek(0)  # Reset file pointer to the beginning
+    lines = file.readlines()
+    sql_lines = []
+    in_block_comment = False
+    string_quote = ''
+    for line in lines:
+        text, in_block_comment, string_quote = sanitize_sql_line(line.strip(), in_block_comment, string_quote)
+        sql_lines.append(text)
+    return lines, sql_lines
+
+# Split sanitized lines into statements at each ";". Returns a list of
+# (first line, last line, head, text): head is the part of the statement written on its first
+# line, text the whole statement joined with single spaces.
+def split_statements(sql_lines: list) -> list:
+    statements = []
+    segments = []
+    first_line = 0
+    for line_number, text in enumerate(sql_lines, start = 1):
+        remainder = text
+        while remainder:
+            segment, terminator, remainder = remainder.partition(';')
+            segment = segment.strip()
+            if segment:
+                if not segments:
+                    first_line = line_number
+                segments.append(segment)
+            if terminator and segments:
+                statements.append((first_line, line_number, segments[0], ' '.join(segments)))
+                segments = []
+            remainder = remainder.strip()
+    # A statement left without its ";" is reported by semicolon_check, but still judged
+    if segments:
+        statements.append((first_line, len(sql_lines), segments[0], ' '.join(segments)))
+    return statements
+
+EXACT_DELETE = re.compile(r"DELETE FROM `([^`]+)`", re.IGNORECASE)
+EXACT_INSERT = re.compile(r"INSERT INTO `([^`]+)`", re.IGNORECASE)
 
 def insert_delete_safety_check(file: io, file_path: str) -> None:
-    global error_handler, results
-    file.seek(0)  # Reset file pointer to the beginning
-    not_delete = ["creature_template", "gameobject_template", "item_template", "quest_template"]
     check_failed = False
-    previous_line = ""
+    lines, sql_lines = read_sql_lines(file)
 
-    # Parse all the file
-    for line_number, line in enumerate(file, start = 1):
-        if line.strip().startswith("--"):
-            continue
-        if "INSERT" in line and "DELETE" not in previous_line:
-            print(f"❌ No DELETE keyword found before the INSERT in {file_path} at line {line_number}\nIf this error is intended, please notify a maintainer")
+    # Table the statement right above made safe to INSERT into: its DELETE, or a further INSERT
+    # of a batch that DELETE already covers. And every table that had a DELETE so far, to tell
+    # "no DELETE at all" from "DELETE in the wrong place".
+    previous_delete_table = None
+    deleted_tables = set()
+
+    for first_line, last_line, head, statement in split_statements(sql_lines):
+        delete_table = None
+
+        if re.match(r"REPLACE\b", head, re.IGNORECASE):
+            print_error_with_spacing(
+                f"❌ REPLACE INTO statement found in {file_path} at line {first_line}\nUse DELETE + "
+                f"INSERT or UPDATE instead.", "insert_delete")
             check_failed = True
-        previous_line = line
-        match = re.match(r"DELETE FROM\s+`([^`]+)`", line, re.IGNORECASE)
-        if match:
-            table_name = match.group(1)
-            if table_name in not_delete:
-                print(
-                    f"❌ Entries from {table_name} should not be deleted! {file_path} at line {line_number}\nIf this error is intended, please notify a maintainer")
+
+        elif re.match(r"DELETE\b", head, re.IGNORECASE):
+            match = EXACT_DELETE.match(head)
+            if not match:
+                print_error_with_spacing(
+                    f"❌ Invalid DELETE syntax, expected DELETE FROM `table` on one line, with "
+                    f"exactly one space between DELETE and FROM and the table in backticks. "
+                    f"{file_path} at line {first_line}\nIf this error is intended, please notify a "
+                    f"maintainer", "insert_delete")
                 check_failed = True
+                # Still remember the table, so the INSERT below is not reported a second time
+                loose = re.match(r"DELETE\s+FROM\s+`?(\w+)`?", statement, re.IGNORECASE)
+                delete_table = loose.group(1) if loose else None
+            else:
+                delete_table = match.group(1)
+                if delete_table in NOT_DELETE_TABLES:
+                    print_error_with_spacing(
+                        f"❌ Entries from {delete_table} should not be deleted! {file_path} at line "
+                        f"{first_line}\nIf this error is intended, please notify a maintainer", "insert_delete")
+                    check_failed = True
+            if delete_table:
+                deleted_tables.add(delete_table)
+
+        elif re.match(r"INSERT\b", head, re.IGNORECASE):
+            match = EXACT_INSERT.match(head)
+            if not match:
+                print_error_with_spacing(
+                    f"❌ Invalid INSERT syntax, expected INSERT INTO `table` on one line, with "
+                    f"exactly one space between INSERT and INTO and the table in backticks. "
+                    f"{file_path} at line {first_line}\nIf this error is intended, please notify a "
+                    f"maintainer", "insert_delete")
+                check_failed = True
+                loose = re.match(r"INSERT\s+(?:IGNORE\s+)?INTO\s+`?(\w+)`?", statement, re.IGNORECASE)
+                table = loose.group(1) if loose else None
+            else:
+                table = match.group(1)
+                # Without its column list an INSERT breaks, or shifts its values, once the table changes
+                if not re.match(r"INSERT INTO `[^`]+`\s*\(", statement, re.IGNORECASE):
+                    print_error_with_spacing(
+                        f"❌ INSERT without a column list, name every column it fills: "
+                        f"INSERT INTO `{table}` (`a`, `b`) VALUES ... {file_path} at line {first_line}",
+                        "insert_delete")
+                    check_failed = True
+            if table and table != previous_delete_table:
+                if table in deleted_tables:
+                    print_error_with_spacing(
+                        f"❌ The DELETE for `{table}` must be the statement directly above its "
+                        f"INSERT. {file_path} at line {first_line}", "insert_delete")
+                else:
+                    print_error_with_spacing(
+                        f"❌ No DELETE keyword found before the INSERT in {file_path} at line "
+                        f"{first_line}\nIf this error is intended, please notify a maintainer", "insert_delete")
+                check_failed = True
+            elif table:
+                delete_table = table  # a batch split over several INSERTs shares the one DELETE
+
+        previous_delete_table = delete_table
 
     if spawn_filter_check(file, file_path):
         check_failed = True
 
     # Handle the script error and update the result output
     if check_failed:
-        error_handler = True
-        results["INSERT, UPDATE & DELETE safety usage check"] = "Failed"
+        fail_check("INSERT, UPDATE & DELETE safety usage check")
 
 # Reduce a line to the SQL it holds: block comments, inline comments and quoted literals are
 # dropped, with a string literal replaced by '' so a ";" inside one is not a terminator.
@@ -371,25 +793,29 @@ def spawn_filter_check(file: io, file_path: str) -> bool:
     def report(clause: str, line_number: int, statement_name: str) -> bool:
         # A disjunction needs real boolean parsing to judge, so it is refused rather than guessed at
         if re.search(r"\bOR\b", clause, re.IGNORECASE):
-            print(f"❌ {statement_name} must not use OR. Use IN, or split it into one statement per "
-                  f"spawn. {file_path} at line {line_number}\n"
-                  f"If this error is intended, please notify a maintainer")
+            print_error_with_spacing(
+                f"❌ {statement_name} must not use OR. Use IN, or split it into one statement per spawn. "
+                f"{file_path} at line {line_number}\nIf this error is intended, please notify a maintainer",
+                "insert_delete")
             return True
         missing = [column for column in ("id", "guid") if not has_column_filter(clause, column)]
         if not missing:
             return False
         columns = " and ".join(f"`{column}`" for column in missing)
-        print(f"❌ {statement_name} must filter on both `id` and `guid` (missing: {columns}). "
-              f"{file_path} at line {line_number}\nIf this error is intended, please notify a maintainer")
+        print_error_with_spacing(
+            f"❌ {statement_name} must filter on both `id` and `guid` (missing: {columns}). "
+            f"{file_path} at line {line_number}\nIf this error is intended, please notify a maintainer",
+            "insert_delete")
         return True
 
     # Which rows a join or a comma list touches cannot be judged without resolving aliases, and a
     # schema qualifier is wrong anyway since the database name is configurable, so the form is
     # refused rather than guessed at.
     def report_indirect_target(targets: str, line_number: int, table: str) -> bool:
-        print(f"❌ A statement touching `{table}` must name it as its only target. Joins, "
-              f"comma-separated targets and schema qualifiers are not supported. "
-              f"{file_path} at line {line_number}\nIf this error is intended, please notify a maintainer")
+        print_error_with_spacing(
+            f"❌ A statement touching `{table}` must name it as its only target. Joins, comma-separated targets "
+            f"and schema qualifiers are not supported. {file_path} at line {line_number}\n"
+            f"If this error is intended, please notify a maintainer", "insert_delete")
         return True
 
     # Judged once the whole statement is accumulated, since DELETE, FROM and the table name can
@@ -442,8 +868,6 @@ def spawn_filter_check(file: io, file_path: str) -> bool:
     return check_failed
 
 def semicolon_check(file: io, file_path: str) -> None:
-    global error_handler, results
-
     file.seek(0)  # Reset file pointer to the start
     check_failed = False
 
@@ -472,7 +896,7 @@ def semicolon_check(file: io, file_path: str) -> None:
 
     def report_missing_semicolon(line_number: int) -> None:
         nonlocal check_failed
-        print(f"❌ Missing semicolon in {file_path} at line {line_number}")
+        print_error_with_spacing(f"❌ Missing semicolon in {file_path} at line {line_number}", "semicolon")
         check_failed = True
 
     for line_number, line in enumerate(lines, start=1):
@@ -553,11 +977,11 @@ def semicolon_check(file: io, file_path: str) -> None:
             if stripped_line.startswith('('):
                 # Get next non-blank line to detect if we're at the last row
                 next_line = get_next_non_blank_line(line_number)
-                
+
                 if next_line and next_line.startswith('('):
                     # Expect comma if another row follows
                     if not stripped_line.endswith(','):
-                        print(f"❌ Missing comma in {file_path} at line {line_number}")
+                        print_error_with_spacing(f"❌ Missing comma in {file_path} at line {line_number}", "semicolon")
                         check_failed = True
                 else:
                     # Expect semicolon if this is the final row
@@ -583,17 +1007,16 @@ def semicolon_check(file: io, file_path: str) -> None:
         report_missing_semicolon(last_statement_line)
 
     if check_failed:
-        error_handler = True
-        results["Missing semicolon check"] = "Failed"
+        fail_check("Missing semicolon check")
 
 def backtick_check(file: io, file_path: str) -> None:
-    global error_handler, results
     file.seek(0)
     check_failed = False
 
     # Find SQL clauses
     pattern = re.compile(
-        r'\b(SELECT|FROM|JOIN|WHERE|GROUP BY|ORDER BY|DELETE FROM|UPDATE|INSERT INTO|SET|REPLACE|REPLACE INTO)\s+(.*?)(?=;$|(?=\b(?:WHERE|SET|VALUES)\b)|$)',  
+        r'\b(SELECT|FROM|JOIN|WHERE|GROUP BY|ORDER BY|DELETE FROM|UPDATE|INSERT INTO|SET|REPLACE|REPLACE INTO)\s+'
+        r'(.*?)(?=;$|(?=\b(?:WHERE|SET|VALUES)\b)|$)',
         re.IGNORECASE | re.DOTALL
     )
 
@@ -610,7 +1033,7 @@ def backtick_check(file: io, file_path: str) -> None:
         # Strip inline comments (safe to do after removing quoted strings)
         sanitized_line = re.sub(r'--.*$', '', sanitized_line)
         matches = pattern.findall(sanitized_line)
-        
+
         for clause, content in matches:
             # Find all words and exclude @variables
             words = re.findall(r'\b(?<!@)([a-zA-Z_][a-zA-Z0-9_]*)\b', content)
@@ -626,6 +1049,7 @@ def backtick_check(file: io, file_path: str) -> None:
                                     "CASE", "WHEN", "THEN", "ELSE", "END", "CREATE", "TABLE",
                                     "ALTER", "DROP", "DATABASE", "INDEX", "VIEW", "TRIGGER",
                                     "PROCEDURE", "FUNCTION", "PRIMARY", "KEY", "FOREIGN", "REFERENCES",
+                                    "CONCAT", "SUBSTRING", "LOCATE",
                                     "CONSTRAINT", "DEFAULT", "AUTO_INCREMENT", "UNIQUE", "CHECK",
                                     "SHOW", "DESCRIBE", "EXPLAIN", "USE", "GRANT", "REVOKE",
                                     "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "LOCK", "UNLOCK",
@@ -636,57 +1060,386 @@ def backtick_check(file: io, file_path: str) -> None:
 
                 # Make sure the word is enclosed in backticks
                 if not re.search(rf'`{re.escape(word)}`', content):
-                    print(f"❌ Missing backticks around ({word}). {file_path} at line {line_number}")
+                    print_error_with_spacing(
+                        f"❌ Missing backticks around ({word}). {file_path} at line {line_number}", "backtick")
                     check_failed = True
 
     if check_failed:
-        error_handler = True
-        results["Backtick check"] = "Failed"
+        fail_check("Backtick check")
 
 def directory_check(file: io, file_path: str) -> None:
-    global error_handler, results
-    file.seek(0)
     check_failed = False
 
     # Normalize path and split into parts
-    normalized_path = os.path.normpath(file_path)  # handles / and \
-    path_parts = normalized_path.split(os.sep)
+    path_parts = relative_path_parts(file_path)  # handles / and \
 
     # Fail if '/base/' is part of the path
     if "base" in path_parts:
-        print(f"❗ {file_path} is changed/added in the base directory.\nIf this is intended, please notify a maintainer.")
+        print_error_with_spacing(
+            f"❗ {file_path} is changed/added in the base directory.\nIf this is intended, please notify "
+            f"a maintainer.", "directory")
         check_failed = True
 
     # Fail if '/archive/' is part of the path
     if "archive" in path_parts:
-        print(f"❗ {file_path} is changed/added in the archive directory.\nIf this is intended, please notify a maintainer.")
+        print_error_with_spacing(
+            f"❗ {file_path} is changed/added in the archive directory.\nIf this is intended, please "
+            f"notify a maintainer.", "directory")
         check_failed = True
 
     if check_failed:
-        error_handler = True
-        results["Directory check"] = "Failed"
+        fail_check("Directory check")
 
+BACKTICKED_NAME = re.compile(r"`[^`]*`")
+TABLE_DEFINITION = re.compile(r"(?:CREATE|ALTER)\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`?(\w+)`?", re.IGNORECASE)
+
+# Tables holding a character name, the one place where the collation differs: utf8mb4_bin keeps
+# the name accent-sensitive
+NAME_COLLATION_TABLES = {"characters", "profanity_name", "reserved_name"}
+
+# The lines of every CREATE TABLE and ALTER TABLE statement as (line number, sanitized text,
+# table name). Table options and column types are only judged there, so a COLLATE in a query or
+# a type name in a value is left alone.
+def table_definition_lines(sql_lines: list) -> list:
+    definition_lines = []
+    for first_line, last_line, head, statement in split_statements(sql_lines):
+        match = TABLE_DEFINITION.match(statement)
+        if not match:
+            continue
+        for line_number in range(first_line, last_line + 1):
+            if sql_lines[line_number - 1]:
+                definition_lines.append((line_number, sql_lines[line_number - 1], match.group(1).lower()))
+    return definition_lines
+
+# Engine, row format, charset and collation of a table definition
 def non_innodb_engine_check(file: io, file_path: str) -> None:
-    global error_handler, results
-    file.seek(0)
     check_failed = False
+    lines, sql_lines = read_sql_lines(file)
 
-    engine_pattern = re.compile(r'ENGINE\s*=\s*([a-zA-Z0-9_]+)', re.IGNORECASE)
+    engine_pattern = re.compile(r'\bENGINE\s*=\s*([a-zA-Z0-9_]+)', re.IGNORECASE)
+    row_format_pattern = re.compile(r'\bROW_FORMAT\s*=\s*([a-zA-Z0-9_]+)', re.IGNORECASE)
+    charset_pattern = re.compile(r'\b(?:CHARSET|CHARACTER\s+SET)\s*=?\s*([a-zA-Z0-9_]+)', re.IGNORECASE)
+    collate_pattern = re.compile(r'\bCOLLATE\s*=?\s*([a-zA-Z0-9_]+)', re.IGNORECASE)
 
-    for line_number, line in enumerate(file, start=1):
-        match = engine_pattern.search(line)
+    for line_number, text, table_name in table_definition_lines(sql_lines):
+        # A leading backticked name is the column this line defines
+        column_match = re.match(r"(?:(?:ADD|MODIFY|CHANGE)\s+(?:COLUMN\s+)?(?:`\w+`\s+)?)?`(\w+)`", text, re.IGNORECASE)
+        column_name = column_match.group(1).lower() if column_match else None
+        # Names are dropped so a column called `engine` or `collate` is not read as an option
+        options = BACKTICKED_NAME.sub("``", text)
+
+        match = engine_pattern.search(options)
         if match:
+            mark_applicable("Table engine check")
             engine = match.group(1).lower()
             if engine != "innodb":
-                print(f"❌ Non-InnoDB engine found: '{engine}' in {file_path} at line {line_number}")
+                print_error_with_spacing(
+                    f"❌ Non-InnoDB engine found: '{engine}' in {file_path} at line {line_number}", "engine")
+                check_failed = True
+
+        match = row_format_pattern.search(options)
+        if match:
+            mark_applicable("Table engine check")
+            row_format = match.group(1).lower()
+            if row_format != "default":
+                print_error_with_spacing(
+                    f"❌ Non-DEFAULT ROW_FORMAT found: '{row_format}' in {file_path} at line {line_number}", "engine")
+                check_failed = True
+
+        match = charset_pattern.search(options)
+        if match:
+            mark_applicable("Table engine check")
+            charset = match.group(1).lower()
+            if charset != "utf8mb4":
+                print_error_with_spacing(
+                    f"❌ Non-utf8mb4 CHARSET found: '{charset}' in {file_path} at line {line_number}", "engine")
+                check_failed = True
+
+        match = collate_pattern.search(options)
+        if match:
+            mark_applicable("Table engine check")
+            collate = match.group(1).lower()
+            if table_name in NAME_COLLATION_TABLES and column_name == "name":
+                if collate != "utf8mb4_bin":
+                    print_error_with_spacing(
+                        f"❌ A character name column has to use COLLATE utf8mb4_bin, the one exception to "
+                        f"utf8mb4_unicode_ci, so the name stays accent-sensitive. Found '{collate}' for "
+                        f"column '{column_name}' in table '{table_name}' in {file_path} at line "
+                        f"{line_number}", "engine")
+                    check_failed = True
+            elif collate != "utf8mb4_unicode_ci":
+                where = f" for column '{column_name}'" if column_name else ""
+                print_error_with_spacing(
+                    f"❌ Non-utf8mb4_unicode_ci COLLATE found: '{collate}'{where} in {file_path} at line "
+                    f"{line_number}", "engine")
                 check_failed = True
 
     if check_failed:
-        error_handler = True
-        results["Table engine check"] = "Failed"    
+        fail_check("Table engine check")
 
-# Collect all files from matching directories
-all_files = collect_files_from_directories(src_directory) + collect_files_from_directories(base_directory) + collect_files_from_directories(archive_directory)
+# Column types of a table definition: no integer display width, no BOOL, no MEDIUMINT.
+# UNSIGNED on a FLOAT, DOUBLE or DECIMAL only warns.
+def column_type_check(file: io, file_path: str) -> None:
+    check_failed = False
+    lines, sql_lines = read_sql_lines(file)
 
-# Main function
-parsing_file(all_files)
+    int_width_pattern = re.compile(r'\b(tinyint|smallint|mediumint|bigint|integer|int)\s*\(\s*\d+\s*\)', re.IGNORECASE)
+
+    for line_number, text, table_name in table_definition_lines(sql_lines):
+        mark_applicable("Column type check")
+        # Column names are dropped so a column called `bool` or `int` is not read as a type
+        text = BACKTICKED_NAME.sub("``", text)
+
+        match = int_width_pattern.search(text)
+        if match:
+            print_error_with_spacing(
+                f"❌ Do not specify a display width for {match.group(1).upper()} columns, it is "
+                f"deprecated. Found in {file_path} at line {line_number}", "column_type")
+            check_failed = True
+        if re.search(r'\b(bool|boolean)\b', text, re.IGNORECASE):
+            print_error_with_spacing(
+                f"❌ BOOL type is not allowed (use TINYINT instead). Found in {file_path} at line "
+                f"{line_number}", "column_type")
+            check_failed = True
+        if re.search(r'\bmediumint\b', text, re.IGNORECASE):
+            print_error_with_spacing(
+                f"❌ MEDIUMINT type is not allowed (use INT instead). Found in {file_path} at line "
+                f"{line_number}", "column_type")
+            check_failed = True
+        if re.search(r'\b(float|double|decimal)\b[^,]*\bunsigned\b', text, re.IGNORECASE):
+            warnings_list.append(
+                f"❗ UNSIGNED is deprecated for FLOAT, DOUBLE and DECIMAL. Use a CHECK (column >= 0) constraint if "
+                f"needed. Found in {file_path} at line {line_number}")
+
+    if check_failed:
+        fail_check("Column type check")
+
+# The database name is configurable, so a file must not select one
+def use_statement_check(file: io, file_path: str) -> None:
+    check_failed = False
+    lines, sql_lines = read_sql_lines(file)
+
+    for line_number, text in enumerate(sql_lines, start=1):
+        if re.match(r'USE\s+\S', text, re.IGNORECASE):
+            mark_applicable("USE statement check")
+            print_error_with_spacing(
+                f"❌ USE statement found in {file_path} at line {line_number}\nDatabase names should "
+                f"not be specified in SQL queries.", "use_statement")
+            check_failed = True
+
+    if check_failed:
+        fail_check("USE statement check")
+
+UPDATE_STATEMENT = re.compile(r"UPDATE\s+`?(\w+)`?\s+SET\s+(.*?)(?:\s+WHERE\b(.*))?$", re.IGNORECASE | re.DOTALL)
+# The column list is optional here so a statement written without one is still recognised
+INSERT_STATEMENT = re.compile(
+    r"INSERT\s+INTO\s+`?(\w+)`?\s*(?:\(([^)]*)\))?\s*VALUES?\s*(.*)$", re.IGNORECASE | re.DOTALL)
+SIMPLE_DELETE = re.compile(r"DELETE\s+FROM\s+`?(\w+)`?\s+WHERE\s+`?(\w+)`?\s*=\s*(-?\d+|@\w+)$", re.IGNORECASE)
+SIMPLE_FILTER = re.compile(r"`?(\w+)`?\s*=\s*(-?\d+|@\w+)$")
+
+# Split on the commas that are not nested in parentheses
+def split_top_level(text: str) -> list:
+    parts = []
+    depth = 0
+    current = []
+    for char in text:
+        if char == '(':
+            depth += 1
+        elif char == ')':
+            depth -= 1
+        if char == ',' and depth == 0:
+            parts.append(''.join(current).strip())
+            current = []
+        else:
+            current.append(char)
+    if ''.join(current).strip():
+        parts.append(''.join(current).strip())
+    return parts
+
+# The (column, value) pairs of the SET clause of an UPDATE
+def set_assignments(set_clause: str) -> list:
+    assignments = []
+    for part in split_top_level(set_clause):
+        match = re.match(r"`?(\w+)`?\s*:?=\s*(.*)$", part, re.DOTALL)
+        if match:
+            assignments.append((match.group(1), match.group(2).strip()))
+    return assignments
+
+# Case-insensitive lookup of a column in one of the table -> columns maps above
+def listed_columns(table_columns: dict, table: str, columns: list) -> list:
+    known = {column.lower() for column in table_columns.get(table.lower(), [])}
+    return [column for column in columns if column.lower() in known]
+
+# An UPDATE of a flag column must set or clear bits, not overwrite the field
+def bitwise_mask_check(file: io, file_path: str) -> None:
+    check_failed = False
+    lines, sql_lines = read_sql_lines(file)
+    whole_field_writes = {}  # (table, column) -> line numbers, for the columns that only warn
+
+    for first_line, last_line, head, statement in split_statements(sql_lines):
+        match = UPDATE_STATEMENT.match(statement)
+        if not match:
+            continue
+        table = match.group(1)
+        for column, value in set_assignments(match.group(2)):
+            is_flag = bool(listed_columns(BITWISE_COLUMNS, table, [column]))
+            is_mask = bool(listed_columns(BITWISE_WARNING_COLUMNS, table, [column]))
+            if not is_flag and not is_mask:
+                continue
+            mark_applicable("Bitwise mask check")
+            # A plain number other than 0 replaces every bit of the field
+            if not re.fullmatch(r"(?:\d+|0x[0-9a-fA-F]+)", value) or int(value, 0) == 0:
+                continue
+            if is_flag:
+                print_error_with_spacing(
+                    f"❌ Absolute value {value} assigned to flag column `{column}` of `{table}`. Set bits "
+                    f"with `{column}` = `{column}` | N and clear them with `{column}` = `{column}` & ~N. "
+                    f"{file_path} at line {first_line}\nIf this error is intended, please notify a "
+                    f"maintainer", "bitwise")
+                check_failed = True
+            else:
+                whole_field_writes.setdefault((table, column), []).append(first_line)
+
+    for (table, column), line_numbers in whole_field_writes.items():
+        warnings_list.append(
+            f"❗ Absolute value assigned to mask column `{column}` of `{table}`. Use | and & ~ when only some of its "
+            f"bits change. {file_path} at {format_lines(line_numbers)}")
+
+    if check_failed:
+        fail_check("Bitwise mask check")
+
+# Statements that differ only in the row they name can be merged: DELETE and UPDATE with IN,
+# INSERT with several rows. Statements written back to back are an error. The same pattern
+# spread over the file only warns: blocks kept apart per creature or quest are easier to review.
+def compact_queries_check(file: io, file_path: str) -> None:
+    check_failed = False
+    lines, sql_lines = read_sql_lines(file)
+
+    patterns = {}  # pattern key -> list of runs, a run being the lines of back-to-back statements
+    previous_key = None
+
+    for first_line, last_line, head, statement in split_statements(sql_lines):
+        statement = re.sub(r"\s+", " ", statement)
+        key = None
+
+        match = SIMPLE_DELETE.match(statement)
+        if match:
+            key = ("DELETE", match.group(1), match.group(2))
+        if not key:
+            match = INSERT_STATEMENT.match(statement)
+            # Only a single-row INSERT can be merged into the one next to it
+            if match and len(split_top_level(match.group(3))) == 1:
+                key = ("INSERT", match.group(1), re.sub(r"\s+", "", match.group(2) or ""))
+        if not key:
+            match = UPDATE_STATEMENT.match(statement)
+            if match and match.group(3):
+                filter_match = SIMPLE_FILTER.match(match.group(3).strip())
+                if filter_match:
+                    key = ("UPDATE", match.group(1), match.group(2).strip() + " WHERE " + filter_match.group(1))
+
+        if key:
+            mark_applicable("Compact queries check")
+            runs = patterns.setdefault(key, [])
+            if key == previous_key:
+                runs[-1].append(first_line)
+            else:
+                runs.append([first_line])
+        previous_key = key
+
+    advice = {
+        "DELETE": "can be consolidated using an IN clause",
+        "INSERT": "with the same columns can be consolidated into a multi-row INSERT",
+        "UPDATE": "with the same SET clause can be consolidated using an IN clause"
+    }
+    for (kind, table, detail), runs in patterns.items():
+        message = f"Multiple {kind} statements for table `{table}` {advice[kind]}"
+        all_lines = [line for run in runs for line in run]
+        if len(all_lines) < 2:
+            continue
+        back_to_back = [run for run in runs if len(run) >= 2]
+        if table in COMPACT_WARNING_TABLES or not back_to_back:
+            warnings_list.append(
+                f"❗ {message}, as long as the file stays readable: keep unrelated entries apart. Found "
+                f"{len(all_lines)} statements in {file_path} at {format_lines(all_lines)}")
+            continue
+        for run in back_to_back:
+            print_error_with_spacing(
+                f"❌ {message}. Found {len(run)} statements in a row in {file_path} at {format_lines(run)}", "compact")
+            check_failed = True
+
+    if check_failed:
+        fail_check("Compact queries check")
+
+# Warn when a statement writes a column whose retail value comes from a sniff, or changes which
+# script drives an entry. Warnings never fail the run: a reviewer decides with the evidence.
+def sniffable_data_check(file: io, file_path: str) -> None:
+    lines, sql_lines = read_sql_lines(file)
+    script_columns = {name.lower() for name in SCRIPT_COLUMNS}
+    sniffed_writes = {}  # (table, "changed" or "inserted") -> [columns, line numbers]
+    script_writes = {}   # table -> [columns, line numbers]
+
+    def remember(store: dict, key, columns: list, line_number: int) -> None:
+        entry = store.setdefault(key, [[], []])
+        entry[0].extend(column for column in columns if column not in entry[0])
+        entry[1].append(line_number)
+
+    for first_line, last_line, head, statement in split_statements(sql_lines):
+        match = UPDATE_STATEMENT.match(statement)
+        if match:
+            mark_applicable("Sniffed data check")
+            table = match.group(1)
+            columns = [column for column, value in set_assignments(match.group(2))]
+            sniffed = listed_columns(SNIFFED_COLUMNS, table, columns)
+            if sniffed:
+                remember(sniffed_writes, (table, "changed"), sniffed, first_line)
+            scripts = [column for column in columns if column.lower() in script_columns]
+            if scripts:
+                remember(script_writes, table, scripts, first_line)
+            continue
+
+        match = INSERT_STATEMENT.match(statement)
+        if match:
+            mark_applicable("Sniffed data check")
+            table = match.group(1)
+            columns = [column.strip().strip('`') for column in (match.group(2) or "").split(',')]
+            sniffed = listed_columns(SNIFFED_COLUMNS, table, columns)
+            if sniffed:
+                remember(sniffed_writes, (table, "inserted"), sniffed, first_line)
+
+    # One warning per table and file, however many statements it covers
+    for (table, action), (columns, line_numbers) in sniffed_writes.items():
+        shown = ', '.join(columns[:8]) + (f" and {len(columns) - 8} more" if len(columns) > 8 else "")
+        warn_check("Sniffed data check",
+                   f"❗ Column(s) {shown} of `{table}` are being {action}, these values are sniffed. Make sure the "
+                   f"change is backed by a sniff. {file_path} at {format_lines(line_numbers)}")
+    for table, (columns, line_numbers) in script_writes.items():
+        warn_check("Sniffed data check",
+                   f"❗ UPDATE changes {', '.join(columns)} in `{table}`. Check that the entry doesn't already have "
+                   f"one defined, otherwise you may be overwriting or duplicating an existing AI/script. {file_path} "
+                   f"at {format_lines(line_numbers)}")
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description = "AzerothCore SQL codestyle check. Every check is described in apps/codestyle/README.md.")
+    parser.add_argument("paths", nargs = "*", metavar = "PATH",
+                        help = "files or directories to check instead of data/sql/updates/pending_db_*")
+    parser.add_argument("--dry-run", action = "store_true",
+                        help = "report every finding but always exit 0, and never fetch from git")
+    arguments = parser.parse_args()
+
+    # The report holds symbols a legacy Windows console code page can't encode
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding = "utf-8", errors = "replace")
+
+    if arguments.paths:
+        files = collect_files_from_paths(arguments.paths)
+    else:
+        # Collect all files from matching directories
+        files = collect_files_from_directories(src_directory)
+
+    # Main function
+    parsing_file(files, bool(arguments.paths), arguments.dry_run)
+
+if __name__ == "__main__":
+    main()
