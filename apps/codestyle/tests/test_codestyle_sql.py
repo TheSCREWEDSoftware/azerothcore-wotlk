@@ -1,0 +1,207 @@
+#
+# This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+# more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program. If not, see <http://www.gnu.org/licenses/>.
+#
+
+"""Tests for apps/codestyle/codestyle-sql.py.
+
+Run from the repository root:
+
+    python -m unittest discover -s apps/codestyle/tests -v
+
+The fixtures provoke every finding of the script. The tests run it over them and assert that
+each finding is reported in a single run, that a dry run exits 0, and that a clean file passes.
+"""
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.normpath(os.path.join(TESTS_DIR, "..", "..", ".."))
+SCRIPT = os.path.join("apps", "codestyle", "codestyle-sql.py")
+FIXTURES = os.path.join("apps", "codestyle", "tests", "fixtures")
+ALL_ERRORS = os.path.join(FIXTURES, "pending_db_world", "all_errors.sql")
+CLEAN = os.path.join(FIXTURES, "pending_db_world", "clean.sql")
+
+ALL_CHECKS = [
+    "Multiple blank lines check",
+    "Trailing whitespace check",
+    "Newline check",
+    "SQL codestyle check",
+    "INSERT, UPDATE & DELETE safety usage check",
+    "Missing semicolon check",
+    "Backtick check",
+    "Directory check",
+    "Table engine check",
+    "Column type check",
+    "USE statement check",
+    "Bitwise mask check",
+    "Compact queries check",
+]
+
+# One fragment per finding the fixtures have to provoke
+EXPECTED_ERRORS = [
+    "Could not decode file",
+    "The last line is not a newline",
+    "Multiple blank lines found in",
+    "Trailing whitespace found",
+    "Tab found!",
+    "Double semicolon (;;) found",
+    "Please use entryorguid syntax instead of EntryOrGuid",
+    "DON'T EDIT broadcast_text TABLE",
+    "REPLACE INTO statement found",
+    "No DELETE keyword found before the INSERT",
+    "The DELETE for `game_tele` must be the statement directly above its INSERT",
+    "Invalid DELETE syntax",
+    "Invalid INSERT syntax",
+    "INSERT without a column list",
+    "Entries from creature_template should not be deleted!",
+    "DELETE FROM `creature` must filter on both `id` and `guid` (missing: `guid`)",
+    "UPDATE `gameobject` must not use OR",
+    "A statement touching `creature` must name it as its only target",
+    "Missing backticks around (creature_template)",
+    "Missing comma in",
+    "Missing semicolon in",
+    "Non-InnoDB engine found: 'myisam'",
+    "Non-DEFAULT ROW_FORMAT found: 'dynamic'",
+    "Non-utf8mb4 CHARSET found: 'utf8'",
+    "Non-utf8mb4_unicode_ci COLLATE found: 'utf8_general_ci'",
+    "Non-utf8mb4_unicode_ci COLLATE found: 'utf8mb4_bin' for column 'label'",
+    "A character name column has to use COLLATE utf8mb4_bin",
+    "Do not specify a display width for INT columns",
+    "BOOL type is not allowed",
+    "MEDIUMINT type is not allowed",
+    "USE statement found",
+    "Absolute value 33554432 assigned to flag column `unit_flags`",
+    "Multiple DELETE statements for table `game_graveyard`",
+    "Multiple INSERT statements for table `game_graveyard`",
+    "Multiple UPDATE statements for table `quest_template_addon`",
+    "is changed/added in the base directory",
+    "is changed/added in the archive directory",
+]
+
+EXPECTED_WARNINGS = [
+    "UNSIGNED is deprecated for FLOAT, DOUBLE and DECIMAL",
+    "Multiple DELETE statements for table `smart_scripts`",
+    "Multiple UPDATE statements for table `quest_template_addon` with the same SET clause can be consolidated "
+    "using an IN clause, as long as",
+    "Absolute value assigned to mask column `SpellPhaseMask` of `spell_proc`",
+    "Column(s) unit_flags of `creature_template` are being changed, these values are sniffed",
+    "UPDATE changes AIName, ScriptName in `creature_template`",
+    "Column(s) Text, NextPageID, VerifiedBuild of `page_text` are being inserted",
+]
+
+def run_script(*arguments: str) -> subprocess.CompletedProcess:
+    environment = dict(os.environ, PYTHONIOENCODING = "utf-8")
+    return subprocess.run(
+        [sys.executable, SCRIPT, *arguments],
+        cwd = REPO_ROOT, env = environment, stdout = subprocess.PIPE, stderr = subprocess.STDOUT,
+        encoding = "utf-8")
+
+class AllErrorsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        # The two findings a saved fixture can't hold: an editor would add the final newline,
+        # and a file that is not UTF-8 breaks tools that read the repository as text
+        cls.temporary = tempfile.TemporaryDirectory()
+        cls.undecodable = os.path.join(cls.temporary.name, "0_not_utf8.sql")
+        with open(cls.undecodable, "wb") as file:
+            file.write(b"-- \xff\xfe not UTF-8\n")
+        cls.no_newline = os.path.join(cls.temporary.name, "1_no_newline.sql")
+        with open(cls.no_newline, "wb") as file:
+            file.write(b"SET @NO_NEWLINE := 1;")
+        # The undecodable file goes first: everything after it must still be reported
+        cls.paths = [cls.undecodable, cls.no_newline, FIXTURES]
+        cls.dry = run_script("--dry-run", *cls.paths)
+        cls.strict = run_script(*cls.paths)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.temporary.cleanup()
+
+    def test_dry_run_exits_zero(self) -> None:
+        self.assertEqual(self.dry.returncode, 0, self.dry.stdout)
+        self.assertIn("Dry run", self.dry.stdout)
+
+    def test_normal_run_exits_one(self) -> None:
+        self.assertEqual(self.strict.returncode, 1, self.strict.stdout)
+
+    def test_both_runs_report_the_same_findings(self) -> None:
+        def findings(output: str) -> list:
+            return [line for line in output.splitlines() if line.startswith(("❌", "❗"))]
+        self.assertEqual(findings(self.dry.stdout), findings(self.strict.stdout))
+
+    def test_every_error_is_reported_in_one_run(self) -> None:
+        for fragment in EXPECTED_ERRORS:
+            with self.subTest(error = fragment):
+                self.assertIn(fragment, self.dry.stdout)
+
+    def test_every_warning_is_reported(self) -> None:
+        for fragment in EXPECTED_WARNINGS:
+            with self.subTest(warning = fragment):
+                self.assertIn(fragment, self.dry.stdout)
+
+    def test_every_check_fails(self) -> None:
+        for check in ALL_CHECKS:
+            with self.subTest(check = check):
+                self.assertIn(f"❌ {check}: Failed", self.dry.stdout)
+        self.assertIn("❗ Sniffed data check: Warnings", self.dry.stdout)
+
+    def test_text_values_are_not_read_as_sql(self) -> None:
+        # The page_text row holds "DELETE", ";" and "--" inside its text
+        with open(os.path.join(REPO_ROOT, ALL_ERRORS), encoding = "utf-8") as file:
+            text_row = next(
+                number for number, line in enumerate(file, start = 1) if "it must not be read as SQL" in line)
+        self.assertNotIn(f"all_errors.sql at line {text_row}\n", self.dry.stdout)
+
+    def test_scattered_statements_only_warn(self) -> None:
+        self.assertIn("Found 2 statements in a row", self.dry.stdout)
+        self.assertNotIn("Found 3 statements in a row", self.dry.stdout)
+
+    def test_runs_from_any_directory(self) -> None:
+        environment = dict(os.environ, PYTHONIOENCODING = "utf-8")
+        result = subprocess.run(
+            [sys.executable, os.path.join(REPO_ROOT, SCRIPT), "--dry-run", os.path.join(REPO_ROOT, FIXTURES)],
+            cwd = self.temporary.name, env = environment, stdout = subprocess.PIPE, stderr = subprocess.STDOUT,
+            encoding = "utf-8")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for check in ALL_CHECKS:
+            if check != "Newline check":
+                with self.subTest(check = check):
+                    self.assertIn(f"❌ {check}: Failed", result.stdout)
+
+class CleanFileTest(unittest.TestCase):
+    def test_clean_file_passes_without_findings(self) -> None:
+        result = run_script(CLEAN)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("❌", result.stdout)
+        self.assertNotIn("❗", result.stdout)
+        self.assertIn("Everything looks good", result.stdout)
+
+    def test_default_run_ignores_the_fixtures(self) -> None:
+        # The fixtures lie in directories called base and archive, which are not data/sql/base
+        result = run_script("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("tests/fixtures", result.stdout.replace(os.sep, "/"))
+
+    def test_missing_path_is_an_error(self) -> None:
+        result = run_script(os.path.join(FIXTURES, "does_not_exist.sql"))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("Path not found", result.stdout)
+
+if __name__ == "__main__":
+    unittest.main()
