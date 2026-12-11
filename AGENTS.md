@@ -14,6 +14,9 @@ AzerothCore is a C++ MMORPG server emulator for World of Warcraft 3.3.5a (WotLK)
   Before writing or changing any `e2e/` test, read `e2e/README.md` and `.agents/docs/e2e-policy.md`.
 - Planning docs go in `.agents/plans/<task-slug>/` (gitignored), named `<task-slug>.<TYPE>.md` (`PLAN`, `REQUIREMENTS`,
   `ANALYSIS`, …).
+- **Never change a sniffed column without sniff evidence** (`unit_flags`, `faction`, `gameobject_template.Data*`, spawn
+  positions, …; the list is `.agents/docs/systems/sniffed-fields.md`). Without own or upstream sniff evidence to cite,
+  fix the behaviour elsewhere or ask.
 - **Credit upstream authors.** Code, a mechanism, or data mirrored from another core (TrinityCore, cMaNGOS, …) is
   committed with `--author` naming the original commit's author (extra sources as `Co-authored-by`), even when rewritten
   against AC or confirmed by own sniffs; find them in the upstream file's commit history.
