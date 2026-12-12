@@ -99,10 +99,15 @@ BITWISE_WARNING_COLUMNS = {
                    "SpellFamilyMask2", "SpellPhaseMask", "SpellTypeMask"]
 }
 
-# Columns the client receives from the server, so their retail value can be read from a sniff
-# (WowPacketParser output for 3.3.5a / 3.4.x, limited to columns that exist in the AzerothCore
-# world database). Changing one needs sniff evidence. Primary keys and the columns the parser
-# only fills with a default (guid, spawntimesecs, wander_distance, MovementType, ...) are left out.
+# Columns whose value the server sends to the client in a packet, so a sniff shows it: the fields
+# WowPacketParser reads for 3.3.5a / 3.4.x, limited to columns that exist in the AzerothCore world
+# database. Changing one needs sniff evidence. Left out on purpose:
+# - primary keys;
+# - what the parser fills with a placeholder or a default (guid, creature_text GroupID and ID,
+#   spawntimesecs, wander_distance, MovementType, ...);
+# - what the parser derives instead of reading: broadcast text ids (looked up from the text), the
+#   emote and sound of a creature_text (separate packets matched by time), gossip option type and
+#   action, and the zone, area, phase and spawn mask of a spawn (the sniffing player's own state).
 # Keep in sync with .agents/docs/systems/sniffed-fields.md
 SNIFFED_COLUMNS = {
     "broadcast_text": [
@@ -111,8 +116,8 @@ SNIFFED_COLUMNS = {
     ],
     "broadcast_text_locale": ["MaleText", "FemaleText", "VerifiedBuild"],
     "creature": [
-        "id", "map", "zoneId", "areaId", "spawnMask", "phaseMask", "equipment_id", "position_x", "position_y",
-        "position_z", "orientation", "npcflag", "unit_flags", "dynamicflags", "VerifiedBuild", "CreateObject"
+        "id", "map", "position_x", "position_y", "position_z", "orientation", "npcflag", "unit_flags", "dynamicflags",
+        "VerifiedBuild", "CreateObject"
     ],
     "creature_addon": ["mount", "bytes1", "bytes2", "emote", "auras"],
     "creature_equip_template": ["ItemID1", "ItemID2", "ItemID3", "VerifiedBuild"],
@@ -128,10 +133,10 @@ SNIFFED_COLUMNS = {
     "creature_template_locale": ["Name", "Title", "VerifiedBuild"],
     "creature_template_model": ["CreatureDisplayID", "DisplayScale", "Probability", "VerifiedBuild"],
     "creature_template_spell": ["Spell", "VerifiedBuild"],
-    "creature_text": ["Text", "Type", "Language", "Emote", "Sound", "BroadcastTextId"],
+    "creature_text": ["Text", "Type", "Language"],
     "gameobject": [
-        "id", "map", "zoneId", "areaId", "spawnMask", "phaseMask", "position_x", "position_y", "position_z",
-        "orientation", "rotation0", "rotation1", "rotation2", "rotation3", "animprogress", "state", "VerifiedBuild"
+        "id", "map", "position_x", "position_y", "position_z", "orientation", "rotation0", "rotation1", "rotation2",
+        "rotation3", "animprogress", "state", "VerifiedBuild"
     ],
     "gameobject_addon": ["parent_rotation0", "parent_rotation1", "parent_rotation2", "parent_rotation3"],
     "gameobject_questitem": ["ItemId", "VerifiedBuild"],
@@ -142,10 +147,7 @@ SNIFFED_COLUMNS = {
     ],
     "gameobject_template_addon": ["faction", "flags"],
     "gameobject_template_locale": ["name", "castBarCaption", "VerifiedBuild"],
-    "gossip_menu_option": [
-        "OptionIcon", "OptionText", "OptionBroadcastTextID", "OptionType", "OptionNpcFlag", "ActionMenuID",
-        "ActionPoiID", "BoxCoded", "BoxMoney", "BoxText", "BoxBroadcastTextID", "VerifiedBuild"
-    ],
+    "gossip_menu_option": ["OptionIcon", "OptionText", "BoxCoded", "BoxMoney", "BoxText", "VerifiedBuild"],
     "item_template": [
         "class", "subclass", "SoundOverrideSubclass", "name", "displayid", "Quality", "Flags", "FlagsExtra",
         "BuyCount", "BuyPrice", "SellPrice", "InventoryType", "AllowableClass", "AllowableRace", "ItemLevel",
@@ -171,16 +173,15 @@ SNIFFED_COLUMNS = {
     ],
     "item_template_locale": ["Name", "Description", "VerifiedBuild"],
     "npc_text": [
-        "text0_0", "text0_1", "BroadcastTextID0", "lang0", "Probability0", "em0_0", "em0_1", "em0_2", "em0_3",
-        "em0_4", "em0_5", "text1_0", "text1_1", "BroadcastTextID1", "lang1", "Probability1", "em1_0", "em1_1",
-        "em1_2", "em1_3", "em1_4", "em1_5", "text2_0", "text2_1", "BroadcastTextID2", "lang2", "Probability2",
-        "em2_0", "em2_1", "em2_2", "em2_3", "em2_4", "em2_5", "text3_0", "text3_1", "BroadcastTextID3", "lang3",
-        "Probability3", "em3_0", "em3_1", "em3_2", "em3_3", "em3_4", "em3_5", "text4_0", "text4_1",
-        "BroadcastTextID4", "lang4", "Probability4", "em4_0", "em4_1", "em4_2", "em4_3", "em4_4", "em4_5", "text5_0",
-        "text5_1", "BroadcastTextID5", "lang5", "Probability5", "em5_0", "em5_1", "em5_2", "em5_3", "em5_4", "em5_5",
-        "text6_0", "text6_1", "BroadcastTextID6", "lang6", "Probability6", "em6_0", "em6_1", "em6_2", "em6_3",
-        "em6_4", "em6_5", "text7_0", "text7_1", "BroadcastTextID7", "lang7", "Probability7", "em7_0", "em7_1",
-        "em7_2", "em7_3", "em7_4", "em7_5", "VerifiedBuild"
+        "text0_0", "text0_1", "lang0", "Probability0", "em0_0", "em0_1", "em0_2", "em0_3", "em0_4", "em0_5",
+        "text1_0", "text1_1", "lang1", "Probability1", "em1_0", "em1_1", "em1_2", "em1_3", "em1_4", "em1_5",
+        "text2_0", "text2_1", "lang2", "Probability2", "em2_0", "em2_1", "em2_2", "em2_3", "em2_4", "em2_5",
+        "text3_0", "text3_1", "lang3", "Probability3", "em3_0", "em3_1", "em3_2", "em3_3", "em3_4", "em3_5",
+        "text4_0", "text4_1", "lang4", "Probability4", "em4_0", "em4_1", "em4_2", "em4_3", "em4_4", "em4_5",
+        "text5_0", "text5_1", "lang5", "Probability5", "em5_0", "em5_1", "em5_2", "em5_3", "em5_4", "em5_5",
+        "text6_0", "text6_1", "lang6", "Probability6", "em6_0", "em6_1", "em6_2", "em6_3", "em6_4", "em6_5",
+        "text7_0", "text7_1", "lang7", "Probability7", "em7_0", "em7_1", "em7_2", "em7_3", "em7_4", "em7_5",
+        "VerifiedBuild"
     ],
     "npc_trainer": ["MoneyCost", "ReqSkillLine", "ReqSkillRank", "ReqLevel"],
     "npc_vendor": ["slot", "maxcount", "ExtendedCost", "VerifiedBuild"],
